@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Data journalism motion sample - scene template</title>
+<style>
+  html, body { margin: 0; background: #111; }
+  canvas { display: block; max-width: 100vw; max-height: 100vh; margin: 0 auto; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script id="race-data" type="application/json"></script>
+<script>
+/*
+  Data journalism sample, 18 s, 30 fps. Pure Canvas2D, deterministic. ALL DATA IS SYNTHETIC.
+    A 0.0-10.4  Bar chart race: zero baseline, fixed bar slots, smooth re-ranking, rescaling axis, year counter.
+    B 10.4-15.0 Sankey: three sources flow into four uses; ribbons widths are proportional to value.
+    C 15.0-18.0 Kinetic poster: one share computed from the race data, shown as a 10x10 waffle.
+  Replace RACE with the JSON written by scripts/csv_to_race.py (same shape). Replace FLOWS with your table.
+*/
+// ---------- data ----------
+function syntheticRace() {
+  // deterministic logistic curves; clearly labelled as synthetic on screen
+  const names = ['Northvale', 'Eastmarch', 'Sunreach', 'Low Fen', 'Greyport', 'Highmoor', 'Westerly', 'Redcliff', 'Ashby', 'Kelton'];
+  const r = mulberry32(2024), years = []; for (let y = 2000; y <= 2024; y++) years.push(y);
+  const series = names.map((name, i) => { const cap = 40 + ((i * 7) % 10) * 17 + r() * 8, mid = 2003 + ((i * 3) % 10) * 1.9 + r(), k = 0.3 + r() * 0.35, base = 4 + i * 2.2;
+    return { name, values: years.map(y => +(base + cap / (1 + Math.exp(-k * (y - mid)))).toFixed(1)) }; });
+  return { title: 'Output by region', unit: 'units', source: 'Synthetic data generated for this template', keys: years, series };
+}
+const FLOWS = { title: 'Where the output goes', unit: 'units', source: 'Synthetic data',
+  sources: ['Plant A', 'Plant B', 'Imports'], targets: ['Homes', 'Industry', 'Transport', 'Losses'],
+  links: [[0, 0, 42], [0, 1, 30], [0, 3, 8], [1, 1, 36], [1, 2, 14], [1, 3, 6], [2, 0, 18], [2, 2, 10], [2, 3, 4]] };
+
+// ---------- setup ----------
+const Q = new URLSearchParams(location.search);
+const P = Q.get('aspect') === '9:16';
+const W = P ? 1080 : 1920, H = P ? 1920 : 1080, FPS = 30, DURATION = 18;
+const SAFE = P ? { l: 72, r: 1008, t: 140, b: 1700 } : { l: 96, r: 1824, t: 72, b: 988 };
+const cv = document.getElementById('stage'); cv.width = W; cv.height = H; const ctx = cv.getContext('2d');
+const C = { bg: '#F4F1EA', ink: '#121212', mute: '#6B6B6B', grid: 'rgba(18,18,18,0.12)', accent: '#E4572E' };
+const PALETTE = ['#2F6DB5', '#E4572E', '#F3A712', '#29A36A', '#8E5BB5', '#1BA3B8', '#D1477A', '#6B7A8F', '#B5651D', '#4C9F70'];
+const SANS = "'Inter', 'Helvetica Neue', 'Liberation Sans', Arial, sans-serif";
+const NUM = "'Inter', 'Roboto Mono', 'DejaVu Sans Mono', monospace";
+function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const RACE_EL = document.getElementById('race-data');   // paste csv_to_race.py output into this tag to use real data
+const RACE = RACE_EL && RACE_EL.textContent.trim() ? JSON.parse(RACE_EL.textContent) : syntheticRace();
+RACE.series.forEach((s, i) => s.color = s.color || PALETTE[i % PALETTE.length]);
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x)), lerp = (a, b, k) => a + (b - a) * k, seg = (t, a, b) => clamp((t - a) / (b - a));
+const eio = k => k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2, eo = k => 1 - Math.pow(1 - k, 3), back = k => 1 + 2.7 * Math.pow(k - 1, 3) + 1.7 * Math.pow(k - 1, 2);
+function mk(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+
+let TEXTS = [];
+function text(s, x, y, font, color, align = 'left', alpha = 1) {
+  if (alpha <= 0.01) return 0;
+  ctx.save(); ctx.globalAlpha *= alpha; ctx.font = font; ctx.fillStyle = color; ctx.textAlign = align; ctx.fillText(s, x, y);
+  const m = ctx.measureText(s), w = m.width, a = m.actualBoundingBoxAscent || 20, d = m.actualBoundingBoxDescent || 4, x0 = align === 'center' ? x - w / 2 : align === 'right' ? x - w : x;
+  if (ctx.globalAlpha > 0.45) { const T = ctx.getTransform(); TEXTS.push({ text: s, x: T.a * x0 + T.e, y: T.d * (y - a) + T.f, w: w * T.a, h: (a + d) * T.d }); }
+  ctx.restore(); return w;
+}
+const measure = (s, f) => { ctx.save(); ctx.font = f; const w = ctx.measureText(s).width; ctx.restore(); return w; };
+function niceStep(max, n) { const raw = max / n, p = Math.pow(10, Math.floor(Math.log10(raw))), f = raw / p; return (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * p; }
+const fmt = v => v >= 100 ? Math.round(v).toLocaleString('en-US') : v.toFixed(1);
+
+let PAPER, GRAIN;
+function bake() {
+  PAPER = mk(W / 2, H / 2); const g = PAPER.getContext('2d'), id = g.createImageData(PAPER.width, PAPER.height), r = mulberry32(9);
+  for (let i = 0; i < id.data.length; i += 4) { const v = (r() - 0.5) * 10; id.data[i] = 244 + v; id.data[i + 1] = 241 + v; id.data[i + 2] = 234 + v; id.data[i + 3] = 255; }
+  g.putImageData(id, 0, 0);
+  GRAIN = []; for (let k = 0; k < 4; k++) { const c = mk(300, 300), gg = c.getContext('2d'), d = gg.createImageData(300, 300), rr = mulberry32(70 + k); for (let i = 0; i < d.data.length; i += 4) { const v = rr() * 255; d.data[i] = d.data[i + 1] = d.data[i + 2] = v; d.data[i + 3] = 12; } gg.putImageData(d, 0, 0); GRAIN.push(c); }
+}
+
+// ---------- A: bar chart race ----------
+const RACE_T0 = 0.6, RACE_T1 = 9.4, TOPN = P ? 10 : 8;
+function valuesAt(t) {
+  const n = RACE.keys.length, f = clamp((t - RACE_T0) / (RACE_T1 - RACE_T0)) * (n - 1), i = Math.min(n - 2, Math.floor(f)), k = f - i;
+  const ke = k * k * (3 - 2 * k);  // ease within each year so bars breathe on the beat
+  return { year: RACE.keys[i] + k * (RACE.keys[i + 1] - RACE.keys[i]), vals: RACE.series.map(s => lerp(s.values[i], s.values[i + 1], ke)) };
+}
+function ranksAt(t) { const v = valuesAt(t).vals, order = v.map((x, q) => [x, q]).sort((a, b) => b[0] - a[0] || a[1] - b[1]), r = []; order.forEach(([, q], p) => r[q] = p); return r; }
+function raceState(t) {
+  // Rank position = average of the true rank over the previous 0.49 s (14 samples).
+  // Still a pure function of t, but overtakes glide instead of teleporting.
+  const st = valuesAt(t), acc = RACE.series.map(() => 0), NS = 14;
+  for (let j = 0; j < NS; j++) ranksAt(t - j * 0.035).forEach((r, q) => acc[q] += r / NS);
+  return { year: st.year, vals: st.vals, ranks: acc };
+}
+function shotRace(t) {
+  const st = raceState(t), out = seg(t, 10.0, 10.6);
+  const L = P ? SAFE.l + 10 : SAFE.l + 250, R = P ? SAFE.r - 130 : SAFE.r - 170;
+  const T = P ? 470 : 280, B = P ? 1520 : 850, slot = (B - T) / TOPN, bh = slot * 0.74;
+  const maxV = Math.max(...st.vals), axisMax = maxV * 1.08, step = niceStep(axisMax, P ? 4 : 5);
+  const X = v => L + (R - L) * v / axisMax;
+  // header
+  text(RACE.title, SAFE.l, P ? SAFE.t + 70 : SAFE.t + 60, `800 ${P ? 64 : 60}px ${SANS}`, C.ink, 'left', seg(t, 0, 0.4));
+  text(`Annual ${RACE.unit}, top ${TOPN} of ${RACE.series.length} ${RACE.entity || 'regions'}`, SAFE.l, P ? SAFE.t + 130 : SAFE.t + 112, `400 ${P ? 34 : 30}px ${SANS}`, C.mute, 'left', seg(t, 0.15, 0.55));
+  // gridlines: fade by distance so rescaling never pops
+  const gk = seg(t, 0.2, 0.7);
+  for (let v = step; v <= axisMax * 1.2; v += step) {
+    const x = X(v); if (x > R + 40) break; const a = gk * clamp((R + 40 - x) / 60);
+    ctx.save(); ctx.globalAlpha = a; ctx.strokeStyle = C.grid; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x, T - 20); ctx.lineTo(x, B); ctx.stroke(); ctx.restore();
+    text(fmt(v), x, T - 34, `500 ${P ? 26 : 24}px ${NUM}`, C.mute, 'center', a);
+  }
+  // bars
+  const order = st.ranks.map((r, q) => [r, q]).sort((a, b) => b[0] - a[0]);
+  for (const [rank, q] of order) {
+    if (rank > TOPN - 0.35) continue;
+    const s = RACE.series[q], y = T + rank * slot + (slot - bh) / 2, v = st.vals[q], grow = eo(seg(t, 0.3 + rank * 0.05, 0.9 + rank * 0.05));
+    const slide = eio(clamp(out * 1.6 - rank * 0.05)), xoff = -slide * (R + 400);
+    const a = clamp((TOPN - 0.35 - rank) * 1.6);
+    // labels dim while a bar is between slots (rank swap) and fade quickly on exit, so they never collide or leave the safe area
+    const mid = Math.min(1, 1.6 * (1 - Math.abs(2 * (rank - Math.floor(rank)) - 1))), la = a * (1 - 0.85 * mid * mid * (3 - 2 * mid)) * clamp(1 - slide * 25);
+    ctx.save(); ctx.globalAlpha = a; ctx.translate(xoff, 0);
+    const bw = (X(v) - L) * grow;
+    ctx.fillStyle = s.color; ctx.fillRect(L, y, bw, bh);
+    ctx.fillStyle = 'rgba(255,255,255,0.18)'; ctx.fillRect(L, y, bw, bh * 0.18);
+    const nf = `700 ${P ? 30 : 32}px ${SANS}`;
+    if (P) { // portrait: name inside the bar when it fits, else outside
+      const nw = measure(s.name, nf);
+      const fits = nw + 36 < bw;
+      if (fits) text(s.name, L + 18, y + bh * 0.66, nf, '#fff', 'left', la / Math.max(a, 1e-3)); else text(s.name, L + bw + 14, y + bh * 0.66, nf, C.ink, 'left', la / Math.max(a, 1e-3));
+      text(fmt(v * grow), L + bw + 14 + (fits ? 0 : nw + 16), y + bh * 0.66, `600 28px ${NUM}`, C.mute, 'left', la / Math.max(a, 1e-3));
+    } else {
+      text(s.name, L - 18, y + bh * 0.66, nf, C.ink, 'right', la / Math.max(a, 1e-3));
+      text(fmt(v * grow), L + bw + 14, y + bh * 0.66, `600 30px ${NUM}`, C.ink, 'left', la / Math.max(a, 1e-3));
+    }
+    ctx.restore();
+  }
+  // zero baseline, always visible and heavier than gridlines
+  ctx.save(); ctx.globalAlpha = 1 - out; ctx.fillStyle = C.ink; ctx.fillRect(L - 3, T - 20, 5, B - T + 20); ctx.restore();
+  text('0', L, T - 34, `500 ${P ? 26 : 24}px ${NUM}`, C.mute, 'center', gk * (1 - out));
+  // year counter
+  const yr = String(Math.floor(st.year + 1e-6));
+  text(yr, SAFE.r, P ? SAFE.t + 250 : B - 30, `900 ${P ? 150 : 210}px ${NUM}`, 'rgba(18,18,18,0.16)', 'right', seg(t, 0.2, 0.6) * (1 - out));
+  // progress rail
+  const pk = clamp((t - RACE_T0) / (RACE_T1 - RACE_T0));
+  ctx.save(); ctx.globalAlpha = 1 - out; ctx.fillStyle = 'rgba(18,18,18,0.15)'; ctx.fillRect(L, B + 34, R - L, 4); ctx.fillStyle = C.accent; ctx.fillRect(L, B + 34, (R - L) * pk, 4); ctx.restore();
+  text(String(RACE.keys[0]), L, B + 72, `500 24px ${NUM}`, C.mute, 'left', 1 - out); text(String(RACE.keys[RACE.keys.length - 1]), R, B + 72, `500 24px ${NUM}`, C.mute, 'right', 1 - out);
+}
+
+// ---------- B: sankey ----------
+function sankeyLayout() {
+  const along0 = P ? 470 : SAFE.l + 280, along1 = P ? 1500 : SAFE.r - 300;   // flow axis (x in landscape, y in portrait)
+  const cross0 = P ? SAFE.l + 20 : 260, cross1 = P ? SAFE.r - 20 : 900, gap = P ? 40 : 34;
+  const total = FLOWS.links.reduce((a, l) => a + l[2], 0), span = cross1 - cross0;
+  const node = (names, side) => { const sums = names.map((_, i) => FLOWS.links.filter(l => l[side] === i).reduce((a, l) => a + l[2], 0));
+    const usable = span - gap * (names.length - 1), sc = usable / total; let c = cross0;
+    return names.map((n, i) => { const o = { name: n, value: sums[i], c0: c, c1: c + sums[i] * sc }; c = o.c1 + gap; return o; }); };
+  const S = node(FLOWS.sources, 0), T = node(FLOWS.targets, 1), sc = (span - gap * (FLOWS.sources.length - 1)) / total;
+  const so = S.map(n => n.c0), to = T.map(n => n.c0);
+  const links = FLOWS.links.map(([a, b, v]) => { const w = v * sc, l = { a, b, v, s0: so[a], t0: to[b], w }; so[a] += w; to[b] += w; return l; });
+  return { S, T, links, along0, along1, total };
+}
+function shotSankey(t) {
+  const lt = t - 10.4, lay = sankeyLayout(), nw = 26, out = seg(t, 14.6, 15.1);
+  const pt = (al, cr) => P ? [cr, al] : [al, cr];
+  text(FLOWS.title, SAFE.l, P ? SAFE.t + 70 : SAFE.t + 60, `800 ${P ? 64 : 60}px ${SANS}`, C.ink, 'left', seg(lt, 0, 0.4) * (1 - out));
+  text(`Flows in ${FLOWS.unit}; ribbon width is proportional to value`, SAFE.l, P ? SAFE.t + 130 : SAFE.t + 112, `400 ${P ? 32 : 30}px ${SANS}`, C.mute, 'left', seg(lt, 0.15, 0.55) * (1 - out));
+  ctx.save(); ctx.globalAlpha = 1 - out;
+  // ribbons, revealed one source at a time by sweeping along the flow axis
+  lay.links.forEach((l, i) => {
+    const k = eio(seg(lt, 0.5 + l.a * 0.55 + (i % 3) * 0.08, 1.5 + l.a * 0.55 + (i % 3) * 0.08)); if (k <= 0) return;
+    const a0 = lay.along0 + nw, a1 = lay.along1, m = (a0 + a1) / 2, col = PALETTE[l.a];
+    ctx.save(); const cut = lerp(a0, a1, k); ctx.beginPath(); if (P) ctx.rect(0, 0, W, cut); else ctx.rect(0, 0, cut, H); ctx.clip();
+    ctx.fillStyle = col; ctx.globalAlpha = 0.42;
+    ctx.beginPath(); ctx.moveTo(...pt(a0, l.s0)); ctx.bezierCurveTo(...pt(m, l.s0), ...pt(m, l.t0), ...pt(a1, l.t0));
+    ctx.lineTo(...pt(a1, l.t0 + l.w)); ctx.bezierCurveTo(...pt(m, l.t0 + l.w), ...pt(m, l.s0 + l.w), ...pt(a0, l.s0 + l.w)); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  });
+  // nodes and labels
+  const nodeDraw = (n, al, i, side) => {
+    const k = eo(seg(lt, side ? 1.6 + i * 0.15 : 0.2 + i * 0.12, side ? 2.1 + i * 0.15 : 0.7 + i * 0.12)); if (k <= 0) return;
+    ctx.fillStyle = side ? C.ink : PALETTE[i]; const [x, y] = pt(al, n.c0); const [w, h] = P ? [(n.c1 - n.c0) * k, nw] : [nw, (n.c1 - n.c0) * k]; ctx.fillRect(x, y, w, h);
+    const pct = Math.round(n.value / lay.total * 100) + '%', lf = `700 ${P ? 30 : 32}px ${SANS}`, vf = `500 ${P ? 26 : 28}px ${NUM}`;
+    if (P) { const cx = (n.c0 + n.c1) / 2, yy = side ? al + nw + 46 : al - 52; text(n.name, cx, yy, lf, C.ink, 'center', k); text(`${n.value} · ${pct}`, cx, yy + 34, vf, C.mute, 'center', k); }
+    else { const cy = (n.c0 + n.c1) / 2, xx = side ? al + nw + 18 : al - 18, al2 = side ? 'left' : 'right'; text(n.name, xx, cy - 2, lf, C.ink, al2, k); text(`${n.value} · ${pct}`, xx, cy + 34, vf, C.mute, al2, k); }
+  };
+  lay.S.forEach((n, i) => nodeDraw(n, lay.along0, i, 0)); lay.T.forEach((n, i) => nodeDraw(n, lay.along1, i, 1));
+  ctx.restore();
+}
+
+// ---------- C: kinetic poster with waffle ----------
+function shotPoster(t) {
+  const lt = t - 15, last = RACE.series.map(s => s.values[s.values.length - 1]), total = last.reduce((a, b) => a + b, 0);
+  const top = last.indexOf(Math.max(...last)), share = last[top] / total, cells = Math.round(share * 100), col = RACE.series[top].color;
+  const k = seg(lt, 0.2, 1.6), shown = Math.round(cells * eo(k));
+  const gs = P ? 78 : 66, gx = P ? (W - gs * 10) / 2 : SAFE.r - gs * 10 - 20, gy = P ? 860 : (H - gs * 10) / 2 + 20;
+  for (let i = 0; i < 100; i++) { const r = Math.floor(i / 10), c = i % 10, on = i < shown, pk = on ? back(clamp((shown - i) / 4)) : 1;
+    ctx.save(); ctx.translate(gx + c * gs + gs / 2, gy + r * gs + gs / 2); ctx.scale(pk, pk); ctx.fillStyle = on ? col : 'rgba(18,18,18,0.1)'; ctx.fillRect(-gs * 0.42, -gs * 0.42, gs * 0.84, gs * 0.84); ctx.restore(); }
+  const nx = P ? SAFE.l : SAFE.l, ny = P ? SAFE.t + 300 : H * 0.48;
+  text(`${Math.round(share * 100 * eo(k))}%`, nx, ny, `900 ${P ? 260 : 280}px ${SANS}`, col, 'left', seg(lt, 0, 0.3));
+  text(`of ${RACE.keys[RACE.keys.length - 1]} output came from ${RACE.series[top].name}`, nx, ny + (P ? 90 : 90), `700 ${P ? 44 : 46}px ${SANS}`, C.ink, 'left', seg(lt, 0.5, 0.9));
+  text(`1 square = 1% of the total. Share = region / sum of all ${RACE.series.length} regions.`, nx, ny + (P ? 150 : 150), `400 ${P ? 28 : 30}px ${SANS}`, C.mute, 'left', seg(lt, 0.8, 1.2));
+}
+
+function renderAt(t) {
+  t = clamp(t, 0, DURATION - 1e-6); TEXTS = [];
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.drawImage(PAPER, 0, 0, W, H);
+  if (t < 10.6) shotRace(t); if (t >= 10.4 && t < 15.1) shotSankey(t); if (t >= 15) shotPoster(t);
+  text(t < 10.6 ? RACE.source : t < 15 ? FLOWS.source : RACE.source, SAFE.l, SAFE.b - 4, `italic 400 ${P ? 26 : 24}px ${SANS}`, C.mute, 'left', 0.9);
+  ctx.save(); ctx.globalCompositeOperation = 'multiply'; ctx.fillStyle = ctx.createPattern(GRAIN[Math.floor(t * FPS) % 4], 'repeat'); ctx.fillRect(0, 0, W, H); ctx.restore();
+  const f = Math.min(seg(t, 0, 0.25), 1 - seg(t, DURATION - 0.3, DURATION)); if (f < 1) { ctx.fillStyle = `rgba(244,241,234,${1 - f})`; ctx.fillRect(0, 0, W, H); }
+}
+// sound spotting: one soft tick per data year, whoosh on transitions, chime on the reveal
+const EVENTS = RACE.keys.slice(1).map((y, i) => ({ t: +(RACE_T0 + (i + 1) * (RACE_T1 - RACE_T0) / (RACE.keys.length - 1)).toFixed(3), sfx: 'data_tick', gain: 0.35 }));
+EVENTS.push({ t: 10.0, sfx: 'whoosh', gain: 0.6 }, { t: 10.9, sfx: 'flow_swell', gain: 0.5 }, { t: 15.0, sfx: 'pop_cascade', gain: 0.5 }, { t: 16.4, sfx: 'chime', gain: 0.6 });
+const ready = (async () => { bake(); if (document.fonts) await Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 1500))]); })();
+window.__scene = { duration: DURATION, fps: FPS, width: W, height: H, ready, events: EVENTS, renderAt: t => renderAt(t), texts: t => { renderAt(t); return TEXTS.slice(); } };
+if (!Q.has('capture')) ready.then(() => { const t0 = performance.now(); const loop = now => { renderAt(((now - t0) / 1000) % DURATION); requestAnimationFrame(loop); }; requestAnimationFrame(loop); });
+</script>
+</body>
+</html>
